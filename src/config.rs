@@ -393,6 +393,7 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         // Windows cannot rename over an existing file; fall back safely.
         #[cfg(windows)]
         {
+            let _ = err;
             let _ = fs::remove_file(path);
             let res = fs::rename(&tmp, path);
             if res.is_err() {
