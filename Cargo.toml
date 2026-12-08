@@ -1,0 +1,21 @@
+[package]
+name = "skillwake"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Keep Agent Skills (SKILL.md) dormant and wake only what matches via prompt hook, CLI, or stdio MCP"
+license = "MIT"
+repository = "https://github.com/Threadm-ind/skillwake"
+keywords = ["ai", "agent-skills", "claude-code", "mcp", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
