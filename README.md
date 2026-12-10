@@ -51,7 +51,19 @@ A naive search script breaks fast once your skills overlap. `skillwake` handles 
 
 ## Install
 
-Needs Rust 1.85 or newer:
+### macOS and Linux (prebuilt binary, no Rust needed)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Threadm-ind/skillwake/master/install.sh | sh
+```
+
+Installs to `~/.local/bin/skillwake` and checks the SHA-256 hash before replacing anything. Set `SKILLWAKE_INSTALL_DIR` to change the target folder or `SKILLWAKE_VERSION=v0.1.0` to pin a release.
+
+### Windows (prebuilt binary)
+
+Download `skillwake-x86_64-pc-windows-msvc.zip` from the [Releases](https://github.com/Threadm-ind/skillwake/releases/latest) page and put `skillwake.exe` somewhere on your `PATH`.
+
+### Build from source (needs Rust 1.85+)
 
 ```bash
 cargo install --git https://github.com/Threadm-ind/skillwake

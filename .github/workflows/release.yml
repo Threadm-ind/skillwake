@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches Cargo.toml version
+        shell: bash
+        run: |
+          cargo_ver="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [ "v${cargo_ver}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${cargo_ver}" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
+  build:
+    needs: [test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            bin: skillwake
+            smoke: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            bin: skillwake
+            smoke: true
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: skillwake
+            smoke: true
+          - os: macos-15
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin: skillwake
+            smoke: false
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: skillwake.exe
+            smoke: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Smoke test (Unix)
+        if: matrix.smoke && runner.os != 'Windows'
+        shell: bash
+        run: ./target/${{ matrix.target }}/release/${{ matrix.bin }} --version
+      - name: Smoke test (Windows)
+        if: matrix.smoke && runner.os == 'Windows'
+        shell: pwsh
+        run: .\target\${{ matrix.target }}\release\${{ matrix.bin }} --version
+      - name: Package archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist/stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" LICENSE README.md dist/stage/
+          tar -C dist/stage -czf "dist/skillwake-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}" LICENSE README.md
+      - name: Package archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\stage | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}", LICENSE, README.md dist\stage\
+          Compress-Archive -Path dist\stage\* -DestinationPath "dist\skillwake-${{ matrix.target }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skillwake-${{ matrix.target }}
+          path: dist/skillwake-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    needs: [build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist
+          sha256sum skillwake-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update draft GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/skillwake-* dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --draft \
+              --title "skillwake ${GITHUB_REF_NAME}" \
+              --generate-notes \
+              dist/skillwake-* dist/SHA256SUMS.txt
+          fi
