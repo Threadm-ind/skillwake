@@ -1,6 +1,5 @@
 //! Minimal zero-dependency stdio MCP server (JSON-RPC 2.0) for clients without prompt hooks.
 
-use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 
 use serde_json::{Value, json};
@@ -38,8 +37,8 @@ fn tool_text_result(text: String, is_error: bool) -> Value {
             "text": text,
         }]
     });
-    if is_error && let Some(m) = obj.as_object_mut() {
-        m.insert("isError".to_string(), json!(true));
+    if is_error {
+        obj["isError"] = json!(true);
     }
     obj
 }
@@ -130,8 +129,7 @@ fn call_tool(cfg: &RuntimeConfig, params: &Value) -> Result<Value, (i64, String)
                 .unwrap_or(false);
 
             let corpus = load_or_build_corpus(cfg);
-            let empty = HashSet::new();
-            let mut ranked = score_skills(&corpus, query, dormant_only, &empty, true);
+            let mut ranked = score_skills(&corpus, query, dormant_only, true);
             ranked.truncate(limit);
 
             let items: Vec<Value> = ranked
@@ -273,11 +271,14 @@ pub fn serve_mcp(cfg: &RuntimeConfig) -> i32 {
         let Ok(line) = line else {
             break;
         };
-        if let Some(resp) = handle_jsonrpc_line(cfg, &line)
-            && serde_json::to_writer(&mut out, &resp).is_ok()
-            && out.write_all(b"\n").is_ok()
+        let Some(resp) = handle_jsonrpc_line(cfg, &line) else {
+            continue;
+        };
+        if serde_json::to_writer(&mut out, &resp).is_err()
+            || out.write_all(b"\n").is_err()
+            || out.flush().is_err()
         {
-            let _ = out.flush();
+            break;
         }
     }
     0

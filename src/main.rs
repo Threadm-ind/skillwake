@@ -6,7 +6,6 @@ mod hook;
 mod mcp;
 mod text;
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use serde_json::json;
@@ -226,8 +225,7 @@ fn cmd_find(args: &[String]) -> i32 {
             .map(|d| (0.0, d))
             .collect()
     } else {
-        let empty = HashSet::new();
-        let mut ranked = score_skills(&corpus, &query, dormant_only, &empty, true);
+        let mut ranked = score_skills(&corpus, &query, dormant_only, true);
         ranked.truncate(limit);
         ranked.into_iter().map(|s| (s.score, s.doc)).collect()
     };
@@ -621,6 +619,193 @@ mod tests {
     }
 
     #[test]
+    fn manual_skills_require_slash_even_if_mentioned_by_name() {
+        let (root, skills_dir, cache_dir) = temp_workspace("manual");
+        write_skill(
+            &skills_dir,
+            "manual-migration",
+            "---\nname: manual-migration\ndisable-model-invocation: true # manual only\ndescription: Use 'apply changes' for database migrations.\n---\n",
+        );
+        let cfg = RuntimeConfig::resolve(&CliOverrides {
+            dirs: vec![skills_dir],
+            cache_dir: Some(cache_dir),
+            ..Default::default()
+        });
+        for prompt in [
+            "explain manual-migration",
+            "apply changes",
+            "read docs/manual-migration",
+        ] {
+            assert!(recall_for_session(&cfg, "", prompt).is_empty(), "{prompt}");
+        }
+        assert!(recall_for_session(&cfg, "", "/manual-migration").contains("- manual-migration "));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn short_triggers_work_and_negative_phrases_never_trigger() {
+        let (root, skills_dir, cache_dir) = temp_workspace("phrases");
+        write_skill(
+            &skills_dir,
+            "publish",
+            "---\nname: publish\ndescription: Use 'go live'. NOT for 'update database'.\n---\n",
+        );
+        let cfg = RuntimeConfig::resolve(&CliOverrides {
+            dirs: vec![skills_dir],
+            cache_dir: Some(cache_dir),
+            ..Default::default()
+        });
+        assert!(recall_for_session(&cfg, "", "update database").is_empty());
+        assert!(recall_for_session(&cfg, "", "go live").contains("- publish "));
+        assert!(recall_for_session(&cfg, "", "go").is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn short_and_adjacent_quoted_triggers_are_independent() {
+        let triggers = crate::text::extract_triggers("Use 'do qa','next task' or \"go live\".");
+        assert_eq!(triggers, ["do qa", "go live", "next task"]);
+    }
+
+    #[test]
+    fn incidental_description_stems_do_not_wake_a_specialist() {
+        let (root, skills_dir, cache_dir) = temp_workspace("stems");
+        write_skill(
+            &skills_dir,
+            "rust-craft",
+            "---\ndescription: Cargo.toml, Result types and testing in an app backend.\n---\n",
+        );
+        // Two skills mention tests, seven mention apps. Cargo and Result are unique.
+        for i in 1..40 {
+            let desc = match i {
+                1 => "Test an app",
+                2..=6 => "App design",
+                _ => "Routine maintenance",
+            };
+            write_skill(
+                &skills_dir,
+                &format!("helper-{i}"),
+                &format!("---\ndescription: {desc}\n---\n"),
+            );
+        }
+        let cfg = RuntimeConfig::resolve(&CliOverrides {
+            dirs: vec![skills_dir],
+            cache_dir: Some(cache_dir),
+            ..Default::default()
+        });
+        for prompt in ["test the app", "check the test results"] {
+            assert!(
+                !recall_for_session(&cfg, "", prompt).contains("- rust-craft "),
+                "{prompt}"
+            );
+        }
+        for prompt in ["run cargo test", "Rust testing", "Result types"] {
+            assert!(
+                recall_for_session(&cfg, "", prompt).contains("- rust-craft "),
+                "{prompt}"
+            );
+        }
+        assert!(recall_for_session(&cfg, "", "test the app").contains("- helper-1 "));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn slash_wins_over_name_mentions_and_aliases_share_one_slot() {
+        let (root, skills_dir, cache_dir) = temp_workspace("aliases");
+        for alias in ["first", "second"] {
+            write_skill(
+                &skills_dir,
+                alias,
+                "---\nname: publish\ndescription: Use 'go live'.\n---\n",
+            );
+        }
+        write_skill(
+            &skills_dir,
+            "release-notes",
+            "---\ndescription: Use 'release notes' for releases.\n---\n",
+        );
+        let mut cfg = RuntimeConfig::resolve(&CliOverrides {
+            dirs: vec![skills_dir],
+            cache_dir: Some(cache_dir),
+            ..Default::default()
+        });
+        assert_eq!(
+            recall_for_session(&cfg, "s", "go live")
+                .matches("- publish ")
+                .count(),
+            1
+        );
+        assert!(recall_for_session(&cfg, "s", "/second").is_empty());
+        cfg.max_results = 1;
+        let r = recall_for_session(
+            &cfg,
+            "",
+            "/publish and write release notes using release-notes",
+        );
+        assert!(r.contains("- publish "), "{r}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn trigger_boundaries_respect_multibyte_characters() {
+        use crate::text::{has_word_bounded, tokens};
+        assert_eq!(tokens("Étude rapide"), ["étude", "rapide"]);
+        assert_eq!(tokens("préétude rapide"), ["préétude", "rapide"]);
+        assert!(!has_word_bounded("xétude rapide", "étude rapide"));
+        assert!(!has_word_bounded("préétude rapide", "étude rapide"));
+        assert!(!has_word_bounded("étude rapideß", "étude rapide"));
+        assert!(has_word_bounded(
+            "xétude rapide, puis étude rapide.",
+            "étude rapide"
+        ));
+    }
+
+    #[test]
+    fn repeating_a_prompt_does_not_promote_the_next_best_match() {
+        let (root, skills_dir, cache_dir) = temp_workspace("ranking");
+        for name in ["first", "second"] {
+            write_skill(
+                &skills_dir,
+                name,
+                "---\ndescription: Use 'review my work' to inspect a project.\n---\n",
+            );
+        }
+        let cfg = RuntimeConfig::resolve(&CliOverrides {
+            dirs: vec![skills_dir],
+            cache_dir: Some(cache_dir),
+            max_results: Some(1),
+            ..Default::default()
+        });
+        let prompt = "review my work";
+        assert!(recall_for_session(&cfg, "id", prompt).contains("- first "));
+        assert!(recall_for_session(&cfg, "id", prompt).is_empty());
+        assert!(recall_for_session(&cfg, "id", "/second").contains("- second "));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hook_sessions_are_isolated_even_with_missing_or_similar_ids() {
+        let (root, skills_dir, cache_dir) = temp_workspace("sessions");
+        write_skill(&skills_dir, "demo", "---\nname: demo\n---\n");
+        let cli = CliOverrides {
+            dirs: vec![skills_dir],
+            cache_dir: Some(cache_dir),
+            ..Default::default()
+        };
+        for event in [
+            json!({"prompt": "/demo"}),
+            json!({"lastUserInput": "/demo"}),
+            json!({"prompt": "/demo", "session_id": "team:1"}),
+            json!({"prompt": "/demo", "session_id": "team/1"}),
+        ] {
+            let wake = || process_hook_input(&cli, HookFormat::Auto, &event.to_string());
+            assert!(wake().contains("- demo "), "{event}");
+            assert_eq!(wake() == "{}", event.get("session_id").is_some(), "{event}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn two_folder_active_and_dormant_stats_and_recall() {
         let (root, dormant_dir, cache_dir) = temp_workspace("twofolder");
         let active_dir = root.join("active");
@@ -635,7 +820,7 @@ mod tests {
 
         let cfg = RuntimeConfig::resolve(&CliOverrides {
             dirs: vec![dormant_dir],
-            active_dirs: vec![active_dir],
+            active_dirs: vec![active_dir.clone()],
             cache_dir: Some(cache_dir),
             ..Default::default()
         });
@@ -655,6 +840,42 @@ mod tests {
         // Dormant-dir skill still wakes normally.
         assert!(recall_for_session(&cfg, "tf2", "/ship-check").contains("- ship-check "));
 
+        // The host can expose the same skill under a different folder name.
+        write_skill(&active_dir, "shortcut", "---\nname: ship-check\n---\n");
+        assert!(recall_for_session(&cfg, "tf3", "/ship-check").is_empty());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_detects_size_changes_even_when_the_timestamp_is_preserved() {
+        let (root, skills_dir, cache_dir) = temp_workspace("edit");
+        write_skill(
+            &skills_dir,
+            "demo",
+            "---\ndescription: Use 'old trigger'.\n---\n",
+        );
+        let cfg = RuntimeConfig::resolve(&CliOverrides {
+            dirs: vec![skills_dir.clone()],
+            cache_dir: Some(cache_dir),
+            ..Default::default()
+        });
+        let md = skills_dir.join("demo/SKILL.md");
+        let stamp = md.metadata().unwrap().modified().unwrap();
+        assert!(recall_for_session(&cfg, "", "old trigger").contains("- demo "));
+        write_skill(
+            &skills_dir,
+            "demo",
+            "---\ndescription: Use 'updated phrase'.\n---\n",
+        );
+        fs::File::options()
+            .write(true)
+            .open(md)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert!(recall_for_session(&cfg, "", "old trigger").is_empty());
+        assert!(recall_for_session(&cfg, "", "updated phrase").contains("- demo "));
         let _ = fs::remove_dir_all(root);
     }
 

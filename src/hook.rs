@@ -39,9 +39,7 @@ fn check_and_update_turn(cfg: &RuntimeConfig, cid: &str, prompt: &str) -> bool {
         .cache_dir
         .join("sessions")
         .join(format!("{}.turn", safe_id(cid)));
-    if let Ok(prev) = fs::read_to_string(&turn_path)
-        && prev.trim() == hash
-    {
+    if fs::read_to_string(&turn_path).is_ok_and(|prev| prev.trim() == hash) {
         return false;
     }
     let _ = write_atomic_private(&turn_path, hash.as_bytes());
@@ -90,23 +88,19 @@ pub fn process_hook_input(
     };
 
     let mut overrides = base_overrides.clone();
-    if overrides.cwd.is_none()
-        && let Some(cwd_str) = ev
+    if overrides.cwd.is_none() {
+        overrides.cwd = ev
             .get("cwd")
             .or_else(|| ev.get("workspaceRoot"))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-    {
-        overrides.cwd = Some(PathBuf::from(cwd_str));
+            .map(PathBuf::from);
     }
     let cfg = RuntimeConfig::resolve(&overrides);
 
     match effective {
         HookFormat::Claude => {
-            let sid = ev
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("default");
+            let sid = ev.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
             let prompt = ev.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
             let block = recall_for_session(&cfg, sid, prompt);
             if block.is_empty() {
@@ -125,14 +119,14 @@ pub fn process_hook_input(
             let cid = ev
                 .get("conversationId")
                 .and_then(|v| v.as_str())
-                .unwrap_or("default");
+                .unwrap_or("");
             let raw = ev
                 .get("lastUserInput")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let prompt = strip_user_request_tags(raw);
             // Fast path: skip tool follow-up invocations on the same user turn.
-            if !check_and_update_turn(&cfg, cid, &prompt) {
+            if !cid.is_empty() && !check_and_update_turn(&cfg, cid, &prompt) {
                 return "{}".to_string();
             }
             let block = recall_for_session(&cfg, cid, &prompt);

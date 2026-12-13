@@ -44,10 +44,10 @@ A naive search script breaks fast once your skills overlap. `skillwake` handles 
 
 * **Ignores "NOT for..." warnings.** If Skill A says *"NOT for database migrations (use db-migrate)"*, `skillwake` strips that negative clause before indexing so asking for a database migration never wakes Skill A by mistake.
 * **Reads multiline YAML descriptions.** Handles `>`, `>-`, `|`, and `|-` frontmatter blocks cleanly.
-* **Respects manual-only skills.** Any skill with `disable-model-invocation: true` stays asleep on normal prompts and only wakes if you explicitly type `/skill-name`.
-* **Understands triggers and slash commands.** Pulls quoted trigger phrases (`'ship check'`, `"/deploy"`) from your descriptions and ranks explicit `/skill-name` calls at the top.
-* **Cuts noise and repeats.** Drops weak trailing matches (below 45% of the top score), skips skills that are already active, and remembers what it already woke in the current session so it does not repeat itself.
-* **Stays up to date automatically.** Add, edit, or delete any `SKILL.md` and the cache rebuilds on the next run.
+* **Respects manual-only skills.** The hook only suggests a skill marked `disable-model-invocation: true` when you type its `/skill-name`. You can still look it up with `skillwake find`.
+* **Prioritises explicit requests.** A `/skill-name` outranks mentions of other skills. Quoted phrases like `'go live'` can trigger a match even in a short prompt.
+* **Cuts noise and repeats.** The hook skips active skills and suggests each declared skill name at most once per prompt. With a session ID, it also skips previous suggestions without filling their slots with weaker matches. Plain stdin and events without an ID are stateless.
+* **Refreshes the index automatically.** The next lookup detects added or removed files and changes to file size or modification time. If an edit preserves both size and timestamp, remove `corpus-cache.json` at the path shown by `skillwake stats` to force a rebuild.
 
 ## Install
 
@@ -57,7 +57,7 @@ A naive search script breaks fast once your skills overlap. `skillwake` handles 
 curl -fsSL https://raw.githubusercontent.com/Threadm-ind/skillwake/master/install.sh | sh
 ```
 
-Installs to `~/.local/bin/skillwake` and checks the SHA-256 hash before replacing anything. Set `SKILLWAKE_INSTALL_DIR` to change the target folder or `SKILLWAKE_VERSION=v0.1.0` to pin a release.
+Installs to `~/.local/bin/skillwake` and checks the SHA-256 hash before replacing anything. Set `SKILLWAKE_INSTALL_DIR` to change the target folder or `SKILLWAKE_VERSION=v0.2.0` to pin a release.
 
 ### Windows (prebuilt binary)
 

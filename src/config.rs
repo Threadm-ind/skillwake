@@ -5,7 +5,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
 
 use regex::Regex;
 use serde::Deserialize;
@@ -262,30 +261,22 @@ impl RuntimeConfig {
     }
 }
 
-pub fn mtime_ns(path: &Path) -> u128 {
-    fs::metadata(path)
-        .and_then(|md| md.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-}
-
 fn compile_exact_regex(pat: &str) -> Option<Regex> {
     Regex::new(&format!("^(?:{pat})$")).ok()
 }
 
-/// Compute skill names already statically loaded by the harness via active_names, active_dirs, or skills.json.
-pub fn collect_always_active(cfg: &RuntimeConfig) -> BTreeSet<String> {
+/// Explicit names and manifest rules. Directory-based activity is collected during discovery.
+pub fn configured_active(cfg: &RuntimeConfig) -> BTreeSet<String> {
     let mut active = cfg.active_names.clone();
     let home = home_dir();
 
-    // 1. Optional Antigravity-compatible skills.json (`entries[].{path, include_only, exclude}`).
-    if let Some(skills_json_path) = &cfg.skills_json
-        && let Ok(raw) = fs::read(skills_json_path)
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
-        && let Some(entries) = val.get("entries").and_then(|v| v.as_array())
-    {
+    // Optional Antigravity-compatible skills.json (`entries[].{path, include_only, exclude}`).
+    let manifest = cfg
+        .skills_json
+        .as_ref()
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+    if let Some(entries) = manifest.as_ref().and_then(|v| v["entries"].as_array()) {
         for entry in entries {
             let Some(p_str) = entry.get("path").and_then(|v| v.as_str()) else {
                 continue;
@@ -332,18 +323,6 @@ pub fn collect_always_active(cfg: &RuntimeConfig) -> BTreeSet<String> {
                 let excluded = exclude_res.iter().any(|r| r.is_match(&cand));
                 if included && !excluded {
                     active.insert(cand);
-                }
-            }
-        }
-    }
-
-    // 2. Directories whose skills are already statically active (e.g. ~/.claude/skills).
-    for dir in &cfg.active_dirs {
-        if let Ok(rd) = fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if !name.starts_with('.') && e.path().join("SKILL.md").is_file() {
-                    active.insert(name);
                 }
             }
         }

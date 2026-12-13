@@ -2,23 +2,23 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{
-    RuntimeConfig, append_lines_private, collect_always_active, mtime_ns, write_atomic_private,
-};
+use crate::config::{RuntimeConfig, append_lines_private, configured_active, write_atomic_private};
 use crate::text::{
     bigrams, extract_slash_commands, extract_triggers, fnv1a_hex, has_word_bounded, name_tokens,
-    parse_frontmatter, positive_description, prompt_short_tokens, safe_id, take_chars, tokens,
+    parse_frontmatter, positive_description, prompt_short_tokens, safe_id, take_chars, token_forms,
+    tokens, words,
 };
 
 const SKILL_RARE_FRACTION: f64 = 0.08;
 const MIN_MULTI_SCORE: f64 = 6.5;
 const MIN_SINGLE_SCORE: f64 = 6.8;
 const RELATIVE_SCORE_FLOOR: f64 = 0.45;
-const CACHE_SCHEMA_VERSION: u32 = 1;
+const CACHE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillDoc {
@@ -28,9 +28,10 @@ pub struct SkillDoc {
     pub desc: String,
     pub plugin: Option<String>,
     pub disable_model_invocation: bool,
-    pub name_toks: BTreeSet<String>,
-    pub toks: BTreeSet<String>,
-    pub bi: BTreeSet<String>,
+    // Store the sorted sets flat so cache hits never rebuild a tree per skill.
+    pub name_toks: Vec<String>,
+    pub toks: Vec<String>,
+    pub bi: Vec<String>,
     pub triggers: Vec<String>,
 }
 
@@ -41,13 +42,14 @@ pub struct SkillCorpusCache {
     pub fingerprint: String,
     pub always_active: BTreeSet<String>,
     pub docs: Vec<SkillDoc>,
-    pub df: BTreeMap<String, usize>,
+    pub df: Vec<(String, usize)>,
 }
 
 #[derive(Debug)]
 pub struct ScoredSkill<'a> {
     pub score: f64,
     pub explicit: bool,
+    slash: bool,
     pub doc: &'a SkillDoc,
 }
 
@@ -81,165 +83,109 @@ struct DiscoveredSkill {
     skill_md: PathBuf,
     plugin: Option<String>,
     mtime: u128,
+    size: u64,
 }
 
-fn discover_skills(cfg: &RuntimeConfig) -> Vec<DiscoveredSkill> {
+fn discover_skills(cfg: &RuntimeConfig, active: &mut BTreeSet<String>) -> Vec<DiscoveredSkill> {
     let mut found = Vec::new();
-    let mut seen_names: HashSet<String> = HashSet::new();
-
-    // 1. Primary skill directories + active directories (earlier dirs win on name collisions).
-    for dir in cfg.dirs.iter().chain(cfg.active_dirs.iter()) {
-        let Ok(rd) = fs::read_dir(dir) else {
-            continue;
+    let mut seen = HashSet::new();
+    // Keep root precedence and stable ordering. Each SKILL.md needs one metadata lookup.
+    let mut scan = |dir: &Path, plugin: Option<&str>, is_active: bool| {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
         };
-        let mut entries: Vec<(String, PathBuf)> = rd
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
-                    return None;
-                }
-                let sk = e.path().join("SKILL.md");
-                if sk.is_file() { Some((name, sk)) } else { None }
-            })
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (dir_name, sk) in entries {
-            if !seen_names.insert(dir_name.clone()) {
+        let start = found.len();
+        for entry in entries.flatten() {
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            if dir_name.starts_with('.') {
                 continue;
             }
-            let mt = mtime_ns(&sk);
-            found.push(DiscoveredSkill {
-                dir_name,
-                skill_md: sk,
-                plugin: None,
-                mtime: mt,
-            });
-        }
-    }
-
-    // 2. Optional plugin directories (`<plugin_root>/<plugin>/skills/<skill>/SKILL.md`).
-    for plugins_dir in &cfg.plugin_dirs {
-        let Ok(prd) = fs::read_dir(plugins_dir) else {
-            continue;
-        };
-        let mut plug_dirs: Vec<(String, PathBuf)> = prd
-            .flatten()
-            .filter_map(|e| {
-                let pname = e.file_name().to_string_lossy().into_owned();
-                let sdir = e.path().join("skills");
-                if !pname.starts_with('.') && sdir.is_dir() {
-                    Some((pname, sdir))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        plug_dirs.sort_by(|a, b| a.0.cmp(&b.0));
-        for (pname, sdir) in plug_dirs {
-            let Ok(srd) = fs::read_dir(&sdir) else {
+            let skill_md = entry.path().join("SKILL.md");
+            let Ok(meta) = skill_md.metadata() else {
                 continue;
             };
-            let mut entries: Vec<(String, PathBuf)> = srd
-                .flatten()
-                .filter_map(|e| {
-                    let sname = e.file_name().to_string_lossy().into_owned();
-                    let sk = e.path().join("SKILL.md");
-                    if !sname.starts_with('.') && sk.is_file() {
-                        Some((sname, sk))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            for (sname, sk) in entries {
-                if !seen_names.insert(sname.clone()) {
-                    continue;
-                }
-                let mt = mtime_ns(&sk);
-                found.push(DiscoveredSkill {
-                    dir_name: sname,
-                    skill_md: sk,
-                    plugin: Some(pname.clone()),
-                    mtime: mt,
-                });
+            if !meta.is_file() {
+                continue;
+            }
+            if is_active {
+                active.insert(dir_name.clone());
+            }
+            if !seen.insert(dir_name.clone()) {
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            found.push(DiscoveredSkill {
+                dir_name,
+                skill_md,
+                plugin: plugin.map(str::to_owned),
+                mtime,
+                size: meta.len(),
+            });
+        }
+        found[start..].sort_unstable_by(|a, b| a.dir_name.cmp(&b.dir_name));
+    };
+
+    for dir in &cfg.dirs {
+        scan(dir, None, false);
+    }
+    for dir in &cfg.active_dirs {
+        scan(dir, None, true);
+    }
+    for root in &cfg.plugin_dirs {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        let mut plugins: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        plugins.sort();
+        for path in plugins {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with('.') {
+                scan(&path.join("skills"), Some(name), false);
             }
         }
     }
-
     found
 }
 
-fn corpus_fingerprint(cfg: &RuntimeConfig, discovered: &[DiscoveredSkill]) -> String {
-    let mut buf = String::with_capacity(discovered.len() * 64 + 256);
-    buf.push_str(&format!("v{CACHE_SCHEMA_VERSION}\n"));
-    for d in &cfg.dirs {
-        buf.push_str("D:");
-        buf.push_str(&d.to_string_lossy());
-        buf.push('\n');
-    }
-    for d in &cfg.plugin_dirs {
-        buf.push_str("P:");
-        buf.push_str(&d.to_string_lossy());
-        buf.push('\n');
-    }
-    for a in &cfg.active_names {
-        buf.push_str("A:");
-        buf.push_str(a);
-        buf.push('\n');
-    }
-    for ad in &cfg.active_dirs {
-        buf.push_str(&format!("AD:{}:{}\n", ad.to_string_lossy(), mtime_ns(ad)));
-        if let Ok(rd) = fs::read_dir(ad) {
-            let mut names: Vec<String> = rd
-                .flatten()
-                .filter_map(|e| {
-                    let n = e.file_name().to_string_lossy().into_owned();
-                    if !n.starts_with('.') && e.path().join("SKILL.md").is_file() {
-                        Some(n)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            names.sort();
-            for n in names {
-                buf.push_str("AE:");
-                buf.push_str(&n);
-                buf.push('\n');
-            }
-        }
-    }
-    if let Some(sj) = &cfg.skills_json {
-        buf.push_str(&format!("SJ:{}:{}\n", sj.to_string_lossy(), mtime_ns(sj)));
+fn corpus_fingerprint(active: &BTreeSet<String>, discovered: &[DiscoveredSkill]) -> String {
+    use std::fmt::Write;
+    let mut buf = String::with_capacity(discovered.len() * 96 + 256);
+    for name in active {
+        let _ = writeln!(buf, "A:{name}");
     }
     for item in discovered {
-        buf.push_str(&format!(
-            "S:{}:{}:{}:{}\n",
-            item.dir_name,
-            item.skill_md.to_string_lossy(),
+        let _ = writeln!(
+            buf,
+            "S:{}:{}:{}:{}",
+            item.skill_md.display(),
             item.plugin.as_deref().unwrap_or(""),
-            item.mtime
-        ));
+            item.mtime,
+            item.size
+        );
     }
     fnv1a_hex(buf.as_bytes())
 }
 
 pub fn load_or_build_corpus(cfg: &RuntimeConfig) -> SkillCorpusCache {
     let cache_path = cfg.cache_dir.join("corpus-cache.json");
-    let discovered = discover_skills(cfg);
-    let fp = corpus_fingerprint(cfg, &discovered);
+    let mut always_active = configured_active(cfg);
+    let discovered = discover_skills(cfg, &mut always_active);
+    let fp = corpus_fingerprint(&always_active, &discovered);
 
-    if let Ok(bytes) = fs::read(&cache_path)
-        && let Ok(cached) = serde_json::from_slice::<SkillCorpusCache>(&bytes)
-        && cached.version == CACHE_SCHEMA_VERSION
-        && cached.fingerprint == fp
+    if let Some(cached) = fs::read(&cache_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SkillCorpusCache>(&bytes).ok())
+        .filter(|c| c.version == CACHE_SCHEMA_VERSION && c.fingerprint == fp)
     {
         return cached;
     }
 
-    let always_active = collect_always_active(cfg);
     let mut docs = Vec::with_capacity(discovered.len());
     let mut df: BTreeMap<String, usize> = BTreeMap::new();
 
@@ -284,19 +230,25 @@ pub fn load_or_build_corpus(cfg: &RuntimeConfig) -> SkillCorpusCache {
             desc,
             plugin: item.plugin,
             disable_model_invocation: fm.disable_model_invocation,
-            name_toks: n_toks,
-            toks: uniq,
-            bi,
+            name_toks: n_toks.into_iter().collect(),
+            toks: uniq.into_iter().collect(),
+            bi: bi.into_iter().collect(),
             triggers,
         });
     }
 
+    // Active folders may be aliases for skills also indexed under their declared names.
+    for doc in &docs {
+        if always_active.contains(&doc.dir_name) {
+            always_active.insert(doc.name.clone());
+        }
+    }
     let built = SkillCorpusCache {
         version: CACHE_SCHEMA_VERSION,
         fingerprint: fp,
         always_active,
         docs,
-        df,
+        df: df.into_iter().collect(),
     };
     if let Ok(bytes) = serde_json::to_vec(&built) {
         let _ = write_atomic_private(&cache_path, &bytes);
@@ -312,7 +264,6 @@ pub fn score_skills<'a>(
     corpus: &'a SkillCorpusCache,
     prompt: &str,
     skip_active: bool,
-    seen: &HashSet<String>,
     lenient: bool,
 ) -> Vec<ScoredSkill<'a>> {
     let n = corpus.docs.len();
@@ -320,14 +271,31 @@ pub fn score_skills<'a>(
         return Vec::new();
     }
     let lower = prompt.to_lowercase();
+    let short_prompt = prompt.trim().chars().take(8).count() < 8;
     let slash_cmds = extract_slash_commands(&lower);
-    let q_vec = tokens(prompt);
-    let mut qset: BTreeSet<String> = q_vec.iter().cloned().collect();
-    for st in prompt_short_tokens(&lower) {
-        qset.insert(st);
+    let rare_cap = 2.0_f64.max((n as f64) * SKILL_RARE_FRACTION);
+    let frequency = |term: &str| {
+        corpus
+            .df
+            .binary_search_by(|(key, _)| key.as_str().cmp(term))
+            .map_or(1, |i| corpus.df[i].1) as f64
+    };
+    let mut query = BTreeMap::new();
+    let mut rare_words = HashSet::new();
+    let mut q_vec = Vec::new();
+    for (word, term) in token_forms(&lower) {
+        let f = *query
+            .entry(term.clone())
+            .or_insert_with(|| frequency(&term));
+        if f <= rare_cap {
+            rare_words.insert(word);
+        }
+        q_vec.push(term);
+    }
+    for term in prompt_short_tokens(&lower) {
+        query.insert(term.clone(), frequency(&term));
     }
     let qbi = bigrams(&q_vec);
-    let rare_cap = 2.0_f64.max((n as f64) * SKILL_RARE_FRACTION);
 
     let mut scored: Vec<ScoredSkill<'a>> = Vec::new();
 
@@ -335,19 +303,19 @@ pub fn score_skills<'a>(
         if skip_active && is_active(corpus, d) {
             continue;
         }
-        if seen.contains(&d.dir_name) {
-            continue;
-        }
-
         let name_lo = d.name.to_lowercase();
         let dir_lo = d.dir_name.to_lowercase();
+        let slash = slash_cmds.contains(&name_lo) || slash_cmds.contains(&dir_lo);
+        if d.disable_model_invocation && !lenient && !slash {
+            continue;
+        }
 
         let mut score = 0.0_f64;
         let mut explicit = false;
         let mut trigger_hit = false;
 
         // 1. Explicit `/skill` or exact hyphenated skill name.
-        if slash_cmds.contains(&name_lo) || slash_cmds.contains(&dir_lo) {
+        if slash {
             score += 25.0;
             explicit = true;
         } else if (name_lo.contains('-') && has_word_bounded(&lower, &name_lo))
@@ -362,10 +330,6 @@ pub fn score_skills<'a>(
         {
             score += 18.0;
             explicit = true;
-        }
-
-        if d.disable_model_invocation && !explicit && !lenient {
-            continue;
         }
 
         // 2. Quoted trigger phrases from positive description.
@@ -387,18 +351,26 @@ pub fn score_skills<'a>(
             }
         }
 
+        // Short commands and quoted triggers are precise. Short keyword guesses are noisy.
+        if short_prompt && !lenient && !explicit && !trigger_hit {
+            continue;
+        }
+
         // 3. Lexical IDF + name-token boost + bigrams over positive description.
         let mut hits = 0usize;
         let mut rare = false;
-        for t in &qset {
-            if !d.toks.contains(t) {
+        let mut name_hit = false;
+        for (t, &f) in &query {
+            if d.toks.binary_search(t).is_err() {
                 continue;
             }
-            let f = *corpus.df.get(t).unwrap_or(&1) as f64;
             let idf = (((n + 1) as f64) / f).ln();
             score += idf;
-            if d.name_toks.contains(t) && f <= 12.0 {
-                score += 2.5;
+            if d.name_toks.binary_search(t).is_ok() {
+                name_hit = true;
+                if f <= 12.0 {
+                    score += 2.5;
+                }
             }
             hits += 1;
             if f <= rare_cap {
@@ -406,7 +378,7 @@ pub fn score_skills<'a>(
             }
         }
         for b in &qbi {
-            if d.bi.contains(b) {
+            if d.bi.binary_search(b).is_ok() {
                 score += 1.8;
             }
         }
@@ -421,21 +393,31 @@ pub fn score_skills<'a>(
             } else {
                 MIN_SINGLE_SCORE
             };
-            hits > 0 && rare && score >= thresh
+            // For a pair found only in the description, require one distinctive
+            // word verbatim. Stemming alone turns "testing in an app" into "test app".
+            hits > 0
+                && rare
+                && score >= thresh
+                && (hits != 2
+                    || name_hit
+                    || words(&positive_description(&d.desc).to_lowercase())
+                        .any(|w| rare_words.contains(w)))
         };
 
         if accept {
             scored.push(ScoredSkill {
                 score: (score * 100.0).round() / 100.0,
                 explicit,
+                slash,
                 doc: d,
             });
         }
     }
 
     scored.sort_by(|a, b| {
-        b.explicit
-            .cmp(&a.explicit)
+        b.slash
+            .cmp(&a.slash)
+            .then_with(|| b.explicit.cmp(&a.explicit))
             .then_with(|| {
                 b.score
                     .partial_cmp(&a.score)
@@ -449,10 +431,7 @@ pub fn score_skills<'a>(
 /// Recall top dormant skills for a user prompt and record them in per-session dedup state.
 pub fn recall_for_session(cfg: &RuntimeConfig, session_id: &str, prompt: &str) -> String {
     let trimmed = prompt.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("[harness:auto-continue]")
-        || (!trimmed.starts_with('/') && trimmed.chars().count() < 8)
-    {
+    if trimmed.is_empty() || trimmed.contains("[harness:auto-continue]") {
         return String::new();
     }
 
@@ -461,34 +440,34 @@ pub fn recall_for_session(cfg: &RuntimeConfig, session_id: &str, prompt: &str) -
         return String::new();
     }
 
-    let seen_path = if session_id.is_empty() {
-        None
-    } else {
-        Some(
-            cfg.cache_dir
-                .join("sessions")
-                .join(format!("{}.seen", safe_id(session_id))),
-        )
-    };
-    let seen: HashSet<String> = seen_path
-        .as_ref()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .map(|s| s.split_whitespace().map(str::to_string).collect())
-        .unwrap_or_default();
-
-    let mut ranked = score_skills(&corpus, trimmed, true, &seen, false);
+    let mut ranked = score_skills(&corpus, trimmed, true, false);
     if let Some(top) = ranked.first() {
         let floor = top.score * RELATIVE_SCORE_FLOOR;
-        ranked.retain(|s| s.explicit || s.score >= floor);
+        let mut names = HashSet::new();
+        ranked.retain(|s| (s.explicit || s.score >= floor) && names.insert(s.doc.name.as_str()));
     }
     ranked.truncate(cfg.max_results);
     if ranked.is_empty() {
         return String::new();
     }
 
-    if let Some(sp) = &seen_path {
-        let new_seen: Vec<String> = ranked.iter().map(|s| s.doc.dir_name.clone()).collect();
-        let _ = append_lines_private(sp, &new_seen);
+    // Apply the limit first so repeating a prompt never promotes weaker matches.
+    if !session_id.is_empty() {
+        let sp = cfg
+            .cache_dir
+            .join("sessions")
+            .join(format!("{}.seen", safe_id(session_id)));
+        if let Ok(previous) = fs::read_to_string(&sp) {
+            let seen: HashSet<_> = previous.lines().collect();
+            ranked.retain(|s| {
+                !seen.contains(s.doc.name.as_str()) && !seen.contains(s.doc.dir_name.as_str())
+            });
+            if ranked.is_empty() {
+                return String::new();
+            }
+        }
+        let new_seen: Vec<String> = ranked.iter().map(|s| s.doc.name.clone()).collect();
+        let _ = append_lines_private(&sp, &new_seen);
     }
 
     format_recalled_block(&ranked, cfg.max_desc_chars)
@@ -562,7 +541,7 @@ pub fn read_skill_by_name(cfg: &RuntimeConfig, query: &str) -> Result<SkillConte
 
 fn listing_entry_chars(doc: &SkillDoc) -> usize {
     // Typical prompt entry: `- <name> (<path>): <description>\n`
-    doc.name.len() + doc.path.len() + doc.desc.len() + 7
+    doc.name.chars().count() + doc.path.chars().count() + doc.desc.chars().count() + 7
 }
 
 pub fn compute_stats(cfg: &RuntimeConfig) -> CorpusStats {

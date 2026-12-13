@@ -232,7 +232,10 @@ fn stop_set() -> &'static HashSet<&'static str> {
 }
 
 fn stem(w: &str) -> String {
-    let n = w.chars().count();
+    if !w.is_ascii() {
+        return w.to_string();
+    }
+    let n = w.len();
     if n > 5 && w.ends_with("ies") {
         return format!("{}y", &w[..w.len() - 3]);
     }
@@ -251,29 +254,24 @@ fn stem(w: &str) -> String {
     w.to_string()
 }
 
-pub fn tokens(text: &str) -> Vec<String> {
+pub fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '£' | '$'))
+}
+
+/// Keep the original word alongside its stem so a hook can check literal overlap.
+pub fn token_forms(lowered: &str) -> impl Iterator<Item = (&str, String)> {
     let stop = stop_set();
-    let mut out = Vec::new();
-    let lowered = text.to_lowercase();
-    let cleaned: String = lowered
-        .chars()
-        .map(|c| {
-            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '£' || c == '$' {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    for raw in cleaned.split(' ') {
-        if raw.chars().count() >= 3 && !stop.contains(raw) {
-            let s = stem(raw);
-            if s.chars().count() >= 3 && !stop.contains(s.as_str()) {
-                out.push(s);
-            }
+    words(lowered).filter_map(move |raw| {
+        if raw.chars().count() < 3 || stop.contains(raw) {
+            return None;
         }
-    }
-    out
+        let s = stem(raw);
+        (s.chars().count() >= 3 && !stop.contains(s.as_str())).then_some((raw, s))
+    })
+}
+
+pub fn tokens(text: &str) -> Vec<String> {
+    token_forms(&text.to_lowercase()).map(|(_, s)| s).collect()
 }
 
 pub fn bigrams(toks: &[String]) -> BTreeSet<String> {
@@ -325,6 +323,7 @@ pub struct Frontmatter {
 }
 
 pub fn parse_frontmatter(text: &str) -> Frontmatter {
+    let text = text.trim_start_matches('\u{feff}');
     let after_open = if let Some(rest) = text.strip_prefix("---\n") {
         rest
     } else if let Some(rest) = text.strip_prefix("---\r\n") {
@@ -379,12 +378,22 @@ pub fn parse_frontmatter(text: &str) -> Frontmatter {
                 }
                 return parts.join(" ");
             }
-            return val.trim_matches(|c| c == '"' || c == '\'').to_string();
+            // Preserve quotes around a trigger at the end of an unquoted description.
+            for quote in ['"', '\''] {
+                if let Some(inner) = val.strip_prefix(quote).and_then(|v| v.strip_suffix(quote)) {
+                    return inner.to_string();
+                }
+            }
+            return val.to_string();
         }
         String::new()
     };
 
-    let dmi = get("disable-model-invocation").eq_ignore_ascii_case("true");
+    let flag = get("disable-model-invocation");
+    let dmi = flag
+        .split_whitespace()
+        .next()
+        .is_some_and(|v| v.trim_matches(['"', '\'']).eq_ignore_ascii_case("true"));
     Frontmatter {
         name: get("name"),
         description: get("description"),
@@ -400,7 +409,7 @@ pub fn positive_description(desc: &str) -> &str {
             .expect("fence regex")
     });
     match re.find(desc) {
-        Some(m) if m.start() >= 20 => desc[..m.start()].trim(),
+        Some(m) => desc[..m.start()].trim(),
         _ => desc.trim(),
     }
 }
@@ -411,12 +420,10 @@ pub fn extract_triggers(pos_desc: &str) -> Vec<String> {
     static DOUBLE_RE: OnceLock<Regex> = OnceLock::new();
     static PLACEHOLDER_RE: OnceLock<Regex> = OnceLock::new();
 
-    let sre = SINGLE_RE.get_or_init(|| {
-        Regex::new(r"(?:^|[\s,(/:;])'([^'\n]{3,64})'(?:$|[\s,).:;!?])").expect("single regex")
-    });
-    let dre = DOUBLE_RE.get_or_init(|| {
-        Regex::new(r#"(?:^|[\s,(/:;])"([^"\n]{3,64})"(?:$|[\s,).:;!?])"#).expect("double regex")
-    });
+    let sre = SINGLE_RE
+        .get_or_init(|| Regex::new(r"(?:^|[\s,(/:;])'([^'\n]{3,64})'").expect("single regex"));
+    let dre = DOUBLE_RE
+        .get_or_init(|| Regex::new(r#"(?:^|[\s,(/:;])"([^"\n]{3,64})""#).expect("double regex"));
     let pre = PLACEHOLDER_RE.get_or_init(|| {
         Regex::new(r"(?:<[^>]+>|\[[^\]]+\]|&lt;[^&]+&gt;)").expect("placeholder regex")
     });
@@ -424,6 +431,15 @@ pub fn extract_triggers(pos_desc: &str) -> Vec<String> {
     let mut out = BTreeSet::new();
     for re in [sre, dre] {
         for cap in re.captures_iter(pos_desc) {
+            // Check but don't consume the separator: it may start the next match.
+            let end = cap.get(0).expect("whole regex match").end();
+            if pos_desc[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace() && !",).:;!?".contains(c))
+            {
+                continue;
+            }
             let cleaned = pre.replace_all(&cap[1], " ");
             let norm = cleaned
                 .to_lowercase()
@@ -438,7 +454,9 @@ pub fn extract_triggers(pos_desc: &str) -> Vec<String> {
                 out.insert(trimmed.to_string());
                 continue;
             }
-            if trimmed.len() >= 6 && (trimmed.contains(' ') || trimmed.contains('-')) {
+            if (trimmed.len() >= 6 || trimmed.split_whitespace().any(is_short_domain_token))
+                && (trimmed.contains(' ') || trimmed.contains('-'))
+            {
                 out.insert(trimmed.to_string());
             }
         }
@@ -447,26 +465,21 @@ pub fn extract_triggers(pos_desc: &str) -> Vec<String> {
 }
 
 pub fn has_word_bounded(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
+    let Some(first) = needle.chars().next() else {
         return false;
-    }
-    let hb = haystack.as_bytes();
+    };
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
     let mut start = 0;
-    while let Some(rel) = haystack[start..].find(needle) {
-        let idx = start + rel;
-        let end = idx + needle.len();
-        let left_ok = idx == 0 || !is_word_byte(hb[idx - 1]);
-        let right_ok = end == hb.len() || !is_word_byte(hb[end]);
-        if left_ok && right_ok {
+    while let Some(offset) = haystack[start..].find(needle) {
+        let idx = start + offset;
+        let before = haystack[..idx].chars().next_back();
+        let after = haystack[idx + needle.len()..].chars().next();
+        if !before.is_some_and(is_word) && !after.is_some_and(is_word) {
             return true;
         }
-        start = idx + 1;
+        start = idx + first.len_utf8();
     }
     false
-}
-
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
 }
 
 pub fn extract_slash_commands(lower_prompt: &str) -> HashSet<String> {
@@ -474,8 +487,10 @@ pub fn extract_slash_commands(lower_prompt: &str) -> HashSet<String> {
     for word in lower_prompt.split_whitespace() {
         let trimmed =
             word.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | ';' | '!' | '?' | ')' | '('));
-        if let Some(cmd) = trimmed.strip_prefix('/')
-            && !cmd.is_empty()
+        let Some(cmd) = trimmed.strip_prefix('/') else {
+            continue;
+        };
+        if !cmd.is_empty()
             && !cmd.contains('/')
             && cmd
                 .bytes()
@@ -512,20 +527,14 @@ pub fn fnv1a_hex(bytes: &[u8]) -> String {
 
 /// Sanitize a session or conversation ID into a safe single filename component.
 pub fn safe_id(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .take(96)
-        .collect();
-    if cleaned.is_empty() || cleaned.chars().all(|c| c == '-') {
-        "default".to_string()
-    } else {
-        cleaned
+    if !raw.is_empty()
+        && raw.len() <= 96
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return raw.to_string();
     }
+    // A separate namespace avoids collisions with valid IDs and truncated prefixes.
+    format!("id.{}", fnv1a_hex(raw.as_bytes()))
 }
